@@ -174,7 +174,7 @@ int BPF_PROG(tcp_v6_connect_exit, struct sock *sk, struct sockaddr *uaddr,
   __builtin_memcpy(event->remote_addr, remote_addr.in6_u.u6_addr8, 16);
 
   event->local_port = BPF_CORE_READ(sk, __sk_common.skc_num);
-  event->remote_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
+  event->remote_port = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
 
   event->type = CONNECT;
 

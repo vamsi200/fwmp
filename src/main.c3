@@ -12,7 +12,7 @@ import std::math::random;
 import std::collections::map;
 import linsys;
 import libc;
-import libpcap;
+
 
 const clay::ClayColor COLOR_BG        = { 6, 8, 10, 255 };
 const clay::ClayColor COLOR_BORDER    = { 28, 58, 38, 255 };
@@ -36,8 +36,8 @@ const clay::ClayColor COLOR_TRANSPARENT = { 0, 0, 0, 0 };
 
 RLFont g_font;
 
-const int MAX_APPS  = 32;
-const int MAX_SOCKS = 64;
+const int MAX_APPS  = 1024;
+const int MAX_SOCKS = 4096;
 
 long g_retention_secs    = 100;
 long g_fetch_interval_ms = 100;
@@ -61,6 +61,7 @@ fn void poll_snapshot(NetworkChannel* channel) {
     NetworkSnapshot? snap = channel.snapshot_channel.try_pop();
     if (try snap) {
         if (g_has_snapshot) {
+            g_snapshot.apps.free();
             g_snapshot.sock.free();
             g_snapshot.traffic_stats.free();
             g_snapshot.information.free();
@@ -95,10 +96,16 @@ fn void row_text(String text, bool active, bool warn) {
 }
 
 fn void panel_header(String text) {
-    clay::@ui({ .layout = { .padding = padding_xy(0, 4) }, }) {
+    clay::@ui(
+        {
+            .layout = { .padding = padding_xy(0, 4) },
+        }
+    ) {
         clay::@text(cstr(text), text_cfg(COLOR_DIM));
     };
 }
+
+fn String detail(char* value) => *value == 0 ? "—" : ((ZString)value).str_view();
 
 fn void inspect_line(String label, String value, bool highlight) {
     clay::@ui(
@@ -110,8 +117,8 @@ fn void inspect_line(String label, String value, bool highlight) {
             },
         }
     ) {
-        clay::@text(cstr(label), text_cfg(COLOR_DIM));
-        clay::@text(cstr(value), text_cfg(highlight ? COLOR_ACTIVE_TX : COLOR_TEXT));
+        clay::@text(cstr(label), text_cfg(COLOR_DIM, 16));
+        clay::@text(cstr(value), text_cfg(highlight ? COLOR_ACTIVE_TX : COLOR_TEXT, 16));
     };
 }
 
@@ -234,11 +241,12 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
     }
 
     g_app_count = 0;
-    g_snapshot.app.@each(; Application app, ulong id) {
-        g_app_list[g_app_count] = app;
-        g_app_ids[g_app_count] = id;
+    foreach (row : g_snapshot.apps) {
+        if (g_app_count >= MAX_APPS) break;
+        g_app_list[g_app_count] = row.app;
+        g_app_ids[g_app_count] = row.id;
         g_app_count++;
-    };
+    }
 
     if (!g_has_selected_app && g_app_count > 0) {
         g_selected_app_id = g_app_ids[0];
@@ -316,7 +324,10 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                         .y = clay::ClayLayoutAlignmentY.CENTER
                     },
                 },
-                .border = { .color = COLOR_BORDER, .width = { .bottom = 1 }, },
+                .border = {
+                    .color = COLOR_BORDER,
+                    .width = { .bottom = 1 },
+                },
             }
         ) {
             clay::@text(clay::@string("fwmp v0.1"), text_cfg(COLOR_DIM, 20));
@@ -391,9 +402,9 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                     .y = clay::ClayLayoutAlignmentY.CENTER
                                 },
                             },
-                            .background_color = clay::pointer_over(
-                                clay::@id("retention-dec")
-                            ) ? COLOR_HOVER : COLOR_TRANSPARENT,
+                            .background_color = clay::pointer_over(clay::@id("retention-dec"))
+                                ? COLOR_HOVER
+                                : COLOR_TRANSPARENT,
                             .border = {
                                 .color = COLOR_BORDER,
                                 .width = {
@@ -430,9 +441,9 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                     .y = clay::ClayLayoutAlignmentY.CENTER
                                 },
                             },
-                            .background_color = clay::pointer_over(
-                                clay::@id("retention-inc")
-                            ) ? COLOR_HOVER : COLOR_TRANSPARENT,
+                            .background_color = clay::pointer_over(clay::@id("retention-inc"))
+                                ? COLOR_HOVER
+                                : COLOR_TRANSPARENT,
                             .border = {
                                 .color = COLOR_BORDER,
                                 .width = {
@@ -494,9 +505,9 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                     .y = clay::ClayLayoutAlignmentY.CENTER
                                 },
                             },
-                            .background_color = clay::pointer_over(
-                                clay::@id("fetch-dec")
-                            ) ? COLOR_HOVER : COLOR_TRANSPARENT,
+                            .background_color = clay::pointer_over(clay::@id("fetch-dec"))
+                                ? COLOR_HOVER
+                                : COLOR_TRANSPARENT,
                             .border = {
                                 .color = COLOR_BORDER,
                                 .width = {
@@ -533,9 +544,9 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                     .y = clay::ClayLayoutAlignmentY.CENTER
                                 },
                             },
-                            .background_color = clay::pointer_over(
-                                clay::@id("fetch-inc")
-                            ) ? COLOR_HOVER : COLOR_TRANSPARENT,
+                            .background_color = clay::pointer_over(clay::@id("fetch-inc"))
+                                ? COLOR_HOVER
+                                : COLOR_TRANSPARENT,
                             .border = {
                                 .color = COLOR_BORDER,
                                 .width = {
@@ -602,7 +613,10 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                         .padding = { .left = 14, .right = 14, .top = 4, .bottom = 4 },
                         .child_gap = 2,
                     },
-                    .border = { .color = COLOR_BORDER, .width = { .right = 1 }, },
+                    .border = {
+                        .color = COLOR_BORDER,
+                        .width = { .right = 1 },
+                    },
                 }
             ) {
                 clay::@text(clay::@string("[ apps ]"), text_cfg(COLOR_DIM, 20));
@@ -682,7 +696,10 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                         .padding = { .left = 14, .right = 14, .top = 4, .bottom = 4 },
                         .child_gap = 6,
                     },
-                    .border = { .color = COLOR_BORDER, .width = { .right = 1 }, },
+                    .border = {
+                        .color = COLOR_BORDER,
+                        .width = { .right = 1 },
+                    },
                     .clip = { .vertical = true, .child_offset = scroll_offset_socks },
                 }
             );
@@ -792,10 +809,10 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                     .layout_direction = clay::ClayLayoutDirection.TOP_TO_BOTTOM,
                                     .sizing = {
                                         .width = clay::sizing_grow(),
-                                        .height = clay::sizing_fixed(0)
+                                        .height = clay::sizing_fit()
                                     },
                                     .padding = { .top = 4, .bottom = 0 },
-                                    .child_gap = 5,
+                                    .child_gap = 2,
                                 },
                             }
                         ) {
@@ -805,8 +822,7 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                 clay::@id("process-divider"),
                                 {
                                     .layout = {
-                                        .layout_direction = clay::ClayLayoutDirection
-                                            .LEFT_TO_RIGHT,
+                                        .layout_direction = clay::ClayLayoutDirection.LEFT_TO_RIGHT,
                                         .sizing = {
                                             .width = clay::sizing_grow(),
                                             .height = clay::sizing_fixed(1)
@@ -847,9 +863,9 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                     .layout_direction = clay::ClayLayoutDirection.TOP_TO_BOTTOM,
                                     .sizing = {
                                         .width = clay::sizing_grow(),
-                                        .height = clay::sizing_fixed(0)
+                                        .height = clay::sizing_fit()
                                     },
-                                    .child_gap = 5,
+                                    .child_gap = 2,
                                 },
                             }
                         ) {
@@ -859,8 +875,7 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                 clay::@id("event-divider"),
                                 {
                                     .layout = {
-                                        .layout_direction = clay::ClayLayoutDirection
-                                            .LEFT_TO_RIGHT,
+                                        .layout_direction = clay::ClayLayoutDirection.LEFT_TO_RIGHT,
                                         .sizing = {
                                             .width = clay::sizing_grow(),
                                             .height = clay::sizing_fixed(1)
@@ -879,29 +894,41 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                 info.remote_port
                             );
                             inspect_line("remote", remote_addr, true);
-                            inspect_line("hostname", info.hostname, true);
+                            inspect_line("hostname", detail(&info.meta.hostname[0]), true);
+                            inspect_line("CNAME", detail(&info.meta.canonical[0]), false);
+                            inspect_line("DNS resolver", detail(&info.meta.resolver[0]), false);
+                            inspect_line("TLS cert CN", detail(&info.meta.subject[0]), false);
+                            inspect_line("issuer CN", detail(&info.meta.issuer[0]), false);
 
                             String local_addr = string::tformat(
                                 "[%s]:%d",
-                                fetch::convert_ip(tmem, 2, info.local_addr),
+                                fetch::convert_ip(tmem, info.family, info.local_addr),
                                 info.local_port
                             );
                             inspect_line("local", local_addr, false);
 
-                            inspect_line("protocol", string::tformat("%s", info.protocol), false);
-                            inspect_line("family", string::tformat("%d", info.family), false);
+                            inspect_line(
+                                "protocol",
+                                string::tformat(
+                                    "%s / %s",
+                                    info.protocol,
+                                    info.family == 2 ? "IPv4" : "IPv6"
+                                ),
+                                false
+                            );
+                            inspect_line("service", detail(&info.meta.service[0]), false);
 
-                            SocketState state    = info.sock_state;
-                            String state_display = string::tformat("%s", state);
-                            ClayColor state_color = (state
-                                == SocketState.ESTABLISHED) ? COLOR_GREEN : COLOR_WARN;
+                            SocketState state     = info.sock_state;
+                            String state_display  = string::tformat("%s", state);
+                            ClayColor state_color = (state == SocketState.ESTABLISHED)
+                                ? COLOR_GREEN
+                                : COLOR_WARN;
 
                             clay::@ui_with_id(
                                 clay::@id("inspect-state"),
                                 {
                                     .layout = {
-                                        .layout_direction = clay::ClayLayoutDirection
-                                            .LEFT_TO_RIGHT,
+                                        .layout_direction = clay::ClayLayoutDirection.LEFT_TO_RIGHT,
                                         .sizing = {
                                             .width = clay::sizing_grow(),
                                             .height = clay::sizing_fixed(20)
@@ -970,8 +997,7 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                 clay::@id("socket-divider"),
                                 {
                                     .layout = {
-                                        .layout_direction = clay::ClayLayoutDirection
-                                            .LEFT_TO_RIGHT,
+                                        .layout_direction = clay::ClayLayoutDirection.LEFT_TO_RIGHT,
                                         .sizing = {
                                             .width = clay::sizing_grow(),
                                             .height = clay::sizing_fixed(1)
@@ -1007,16 +1033,16 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                                 false
                             );
 
-                            String state_display = string::tformat("%s", sock.state);
-                            ClayColor state_color = (sock.state
-                                == SocketState.ESTABLISHED) ? COLOR_GREEN : COLOR_WARN;
+                            String state_display  = string::tformat("%s", sock.state);
+                            ClayColor state_color = (sock.state == SocketState.ESTABLISHED)
+                                ? COLOR_GREEN
+                                : COLOR_WARN;
 
                             clay::@ui_with_id(
                                 clay::@id("inspect-state"),
                                 {
                                     .layout = {
-                                        .layout_direction = clay::ClayLayoutDirection
-                                            .LEFT_TO_RIGHT,
+                                        .layout_direction = clay::ClayLayoutDirection.LEFT_TO_RIGHT,
                                         .sizing = {
                                             .width = clay::sizing_grow(),
                                             .height = clay::sizing_fixed(20)
@@ -1087,7 +1113,10 @@ fn void layout(NetworkChannel* channel, bool mouse_clicked) {
                         .y = clay::ClayLayoutAlignmentY.CENTER
                     },
                 },
-                .border = { .color = COLOR_BORDER, .width = { .top = 1 }, },
+                .border = {
+                    .color = COLOR_BORDER,
+                    .width = { .top = 1 },
+                },
             }
         ) {
             footer_key("[up / down / j / k]", "navigate", 0);
@@ -1133,9 +1162,10 @@ fn void clay_raylib_render(clay::ClayRenderCommandArray* commands) => @pool() {
                 clay::ClayRectangleRenderData rd = cmd.render_data.rectangle;
                 rl::RLColor color = to_rl_color(rd.background_color);
                 if (rd.corner_radius.top_left > 0) {
-                    float shortest = bb.width < bb.height ? bb.width : bb.height;
-                    float roundness = shortest > 0 ? (2.0f * rd.corner_radius.top_left)
-                        / shortest : 0;
+                    float shortest  = bb.width < bb.height ? bb.width : bb.height;
+                    float roundness = shortest > 0
+                        ? (2.0f * rd.corner_radius.top_left) / shortest
+                        : 0;
                     rl::draw_rectangle_rounded(rect, roundness, 8, color);
                 } else {
                     rl::draw_rectangle_rec(rect, color);
@@ -1203,6 +1233,45 @@ fn void on_error(clay::ClayErrorData error_data) {
     );
 }
 
+fn bool repeat_key(bool pressed, bool held, double now, double* deadline) {
+    if (pressed) {
+        *deadline = now + 0.25;
+        return true;
+    }
+    if (!held || now < *deadline) return false;
+    *deadline = now + 0.030;
+    return true;
+}
+
+fn bool navigation_key(rl::RLKeyboardKey letter, rl::RLKeyboardKey arrow, double* deadline) {
+    return repeat_key(
+        rl::is_key_pressed(letter) || rl::is_key_pressed(arrow),
+        rl::is_key_down(letter) || rl::is_key_down(arrow),
+        rl::get_time(),
+        deadline
+    );
+}
+
+fn void scroll_row_into_view(clay::ClayString row_base, int idx, clay::ClayElementId scroll_id) {
+    clay::ClayElementId row_id           = clay::get_element_id_with_index(row_base, (uint)idx);
+    clay::ClayElementData row_data       = clay::get_element_data(row_id);
+    clay::ClayElementData container_data = clay::get_element_data(scroll_id);
+    clay::ClayScrollContainerData sc     = clay::get_scroll_container_data(scroll_id);
+    if (!row_data.found || !sc.found || !container_data.found) return;
+
+    float viewport_top    = container_data.bounding_box.y;
+    float viewport_bottom = viewport_top + sc.scroll_container_dimensions.height;
+
+    float row_top    = row_data.bounding_box.y;
+    float row_bottom = row_top + row_data.bounding_box.height;
+
+    if (row_top < viewport_top) {
+        sc.scroll_position.y += (viewport_top - row_top);
+    } else if (row_bottom > viewport_bottom) {
+        sc.scroll_position.y -= (row_bottom - viewport_bottom);
+    }
+}
+
 fn void init_ui(NetworkChannel* channel) {
     @pool_init(&channel.libc, 256) {
         rl::init_window(1280, 720, "fwmp");
@@ -1212,6 +1281,7 @@ fn void init_ui(NetworkChannel* channel) {
         g_font.texture.set_filter(rl::RLTextureFilter.BILINEAR);
         rl::set_target_fps(60);
 
+        clay::set_max_element_count(1024 + 3 * MAX_APPS + 5 * MAX_SOCKS);
         uint mem_size   = clay::min_memory_size();
         char[] clay_buf = mem::new_array(char, mem_size);
         defer mem::free(clay_buf);
@@ -1225,15 +1295,11 @@ fn void init_ui(NetworkChannel* channel) {
         clay::set_current_context(ctx);
         clay::set_measure_text_function(&measure_text, null);
 
-        bool quit = false;
-        while (!rl::window_should_close() && !quit) {
+        double next_down      = 0;
+        double next_up        = 0;
+        float wheel_remainder = 0;
+        while (!rl::window_should_close() && !rl::is_key_pressed(rl::RLKeyboardKey.Q)) {
             @pool() {
-                if (rl::is_key_pressed(rl::RLKeyboardKey.Q)) {
-                    quit = true;
-                    channel.quit = true;
-                    break;
-                }
-
                 if (rl::is_key_pressed(rl::RLKeyboardKey.TAB)) {
                     if (g_focus == "apps") {
                         g_focus = "sockets";
@@ -1244,66 +1310,6 @@ fn void init_ui(NetworkChannel* channel) {
                     }
                 }
 
-                if (rl::is_key_pressed(rl::RLKeyboardKey.DOWN)) {
-                    if (g_focus == "apps") {
-                        if (g_app_count > 0) {
-                            int new_idx = math::min(g_app_idx + 1, g_app_count - 1);
-                            g_app_idx = new_idx;
-                            g_selected_app_id = g_app_ids[new_idx];
-                            g_sock_idx = 0;
-                        }
-                    } else {
-                        if (g_sock_count > 0) {
-                            g_sock_idx = math::min(g_sock_idx + 1, g_sock_count - 1);
-                        }
-                    }
-                }
-
-                if (rl::is_key_pressed(rl::RLKeyboardKey.UP)) {
-                    if (g_focus == "apps") {
-                        if (g_app_count > 0) {
-                            int new_idx = math::max(g_app_idx - 1, 0);
-                            g_app_idx = new_idx;
-                            g_selected_app_id = g_app_ids[new_idx];
-                            g_sock_idx = 0;
-                        }
-                    } else {
-                        if (g_sock_count > 0) {
-                            g_sock_idx = math::max(g_sock_idx - 1, 0);
-                        }
-                    }
-                }
-
-                if (rl::is_key_pressed(rl::RLKeyboardKey.J)) {
-                    if (g_focus == "apps") {
-                        if (g_app_count > 0) {
-                            int new_idx = math::min(g_app_idx + 1, g_app_count - 1);
-                            g_app_idx = new_idx;
-                            g_selected_app_id = g_app_ids[new_idx];
-                            g_sock_idx = 0;
-                        }
-                    } else {
-                        if (g_sock_count > 0) {
-                            g_sock_idx = math::min(g_sock_idx + 1, g_sock_count - 1);
-                        }
-                    }
-                }
-
-                if (rl::is_key_pressed(rl::RLKeyboardKey.K)) {
-                    if (g_focus == "apps") {
-                        if (g_app_count > 0) {
-                            int new_idx = math::max(g_app_idx - 1, 0);
-                            g_app_idx = new_idx;
-                            g_selected_app_id = g_app_ids[new_idx];
-                            g_sock_idx = 0;
-                        }
-                    } else {
-                        if (g_sock_count > 0) {
-                            g_sock_idx = math::max(g_sock_idx - 1, 0);
-                        }
-                    }
-                }
-
                 if (rl::is_key_pressed(rl::RLKeyboardKey.ENTER)) {
                     if (g_focus == "apps") {
                         g_focus = "sockets";
@@ -1311,34 +1317,39 @@ fn void init_ui(NetworkChannel* channel) {
                     }
                 }
 
-                float g_pressed_at                = 0.0f;
-                const float GG_TIMEOUT            = 0.4f;
-                bool g_pressed_once               = false;
-                static float g_pressed_at_static  = 0.0f;
-                static bool g_pressed_once_static = false;
+                bool apps = g_focus == "apps";
+                int count = apps ? g_app_count : g_sock_count;
+                int idx   = apps ? g_app_idx : g_sock_idx;
+                wheel_remainder += rl::get_mouse_wheel_move();
+                int steps = (int)wheel_remainder;
+                wheel_remainder -= (float)steps;
+                idx -= steps;
+                if (navigation_key(rl::RLKeyboardKey.J, rl::RLKeyboardKey.DOWN, &next_down)) idx++;
+                if (navigation_key(rl::RLKeyboardKey.K, rl::RLKeyboardKey.UP, &next_up)) idx--;
 
-                bool g_scroll_to_top    = false;
-                bool g_scroll_to_bottom = false;
-
+                static double last_g = -1.0;
                 if (rl::is_key_pressed(rl::RLKeyboardKey.G)) {
-                    bool shift = rl::is_key_down(rl::RLKeyboardKey.LEFT_SHIFT)
-                        || rl::is_key_down(rl::RLKeyboardKey.RIGHT_SHIFT);
-                    if (shift) {
-                        if (g_sock_count > 0) {
-                            g_sock_idx = g_sock_count - 1;
-                            g_focus = "sockets";
-                        }
-                        g_pressed_once_static = false;
-                        g_scroll_to_bottom = true;
-                    } else if (g_pressed_once_static
-                        && (rl::get_time() - g_pressed_at_static) < GG_TIMEOUT) {
-                        g_sock_idx = 0;
-                        g_focus = "sockets";
-                        g_scroll_to_top = true;
-                        g_pressed_once_static = false;
+                    if (rl::is_key_down(
+                        rl::RLKeyboardKey.LEFT_SHIFT
+                    ) || rl::is_key_down(rl::RLKeyboardKey.RIGHT_SHIFT)) {
+                        idx = count - 1;
+                        last_g = -1.0;
+                    } else if (rl::get_time() - last_g < 0.4) {
+                        idx = 0;
+                        last_g = -1.0;
                     } else {
-                        g_pressed_once_static = true;
-                        g_pressed_at_static = (float)rl::get_time();
+                        last_g = rl::get_time();
+                    }
+                }
+
+                if (count > 0) {
+                    idx = math::clamp(idx, 0, count - 1);
+                    if (apps && idx != g_app_idx) {
+                        g_selected_app_id = g_app_ids[idx];
+                        g_app_idx = idx;
+                        g_sock_idx = 0;
+                    } else if (!apps) {
+                        g_sock_idx = idx;
                     }
                 }
 
@@ -1347,38 +1358,8 @@ fn void init_ui(NetworkChannel* channel) {
                 bool mouse_clicked      = rl::is_mouse_button_pressed(rl::RLMouseButton.LEFT);
                 clay::set_pointer_state({ mouse_pos.x, mouse_pos.y }, mouse_down);
 
-                float wheel_y        = rl::get_mouse_wheel_move();
-                float scroll_delta_y = wheel_y;
-
-                if (g_scroll_to_top) {
-                    scroll_delta_y = 100000;
-                    g_scroll_to_top = false;
-                }
-                if (g_scroll_to_bottom) {
-                    scroll_delta_y = -100000;
-                    g_scroll_to_bottom = false;
-                }
-
-                clay::update_scroll_containers(false, { 0, scroll_delta_y }, rl::get_frame_time());
-
-                if (wheel_y != 0) {
-                    if (g_focus == "apps") {
-                        if (g_app_count > 0) {
-                            int new_idx = math::clamp(g_app_idx - (int)wheel_y, 0, g_app_count - 1);
-                            g_app_idx = new_idx;
-                            g_selected_app_id = g_app_ids[new_idx];
-                            g_sock_idx = 0;
-                        }
-                    } else {
-                        if (g_sock_count > 0) {
-                            g_sock_idx = math::clamp(
-                                g_sock_idx - (int)wheel_y,
-                                0,
-                                g_sock_count - 1
-                            );
-                        }
-                    }
-                }
+                // The focused selection drives scrolling, independent of hover.
+                clay::update_scroll_containers(false, { 0, 0 }, rl::get_frame_time());
 
                 clay::set_layout_dimensions(
                     {
@@ -1392,6 +1373,18 @@ fn void init_ui(NetworkChannel* channel) {
 
                 clay::ClayRenderCommandArray cmds = clay::end_layout(rl::get_frame_time());
 
+                if (g_app_count > 0) scroll_row_into_view(
+                    clay::@string("app-row"),
+                    g_app_idx,
+                    clay::@id("apps-list")
+                );
+
+                if (g_sock_count > 0) scroll_row_into_view(
+                    clay::@string("sock-row"),
+                    g_sock_idx,
+                    clay::@id("col-sockets")
+                );
+
                 rl::begin_drawing();
                 rl::clear_background(rl::BLACK);
                 clay_raylib_render(&cmds);
@@ -1399,6 +1392,7 @@ fn void init_ui(NetworkChannel* channel) {
             };
         }
 
+        fetch::request_stop();
         rl::unload_font(g_font);
         rl::close_window();
     };
@@ -1421,24 +1415,14 @@ fn ZString get_path() {
 }
 
 fn void main(String[] args) {
-    CChar[10240] errbuf;
-    Pcap_t* pcap = pcap::pcap_open_live("enp4s0", 65535, 1, 1000, &errbuf[0]);
-    Bpf_program bpf;
-
-    int res = pcap::pcap_compile(pcap, &bpf, "tcp port 443", 1, 0);
-    if (res == -1) return;
-
-    CInt ret = pcap::pcap_setfilter(pcap, &bpf);
-    if (ret == -1) return;
-
-    Thread t_1, t_2, t_3, t_4;
+    Thread t_1, t_2, t_3;
 
     NetworkChannel nc = { };
     LibcAllocator libc;
 
     nc.libc = libc;
     nc.channel = channel::create_buffered(&libc, 1024)!!;
-    nc.snapshot_channel = channel::create_buffered(&libc, 1024)!!;
+    nc.snapshot_channel = channel::create_buffered(&libc, 2)!!;
 
     defer nc.channel.destroy();
     defer nc.snapshot_channel.destroy();
@@ -1604,28 +1588,10 @@ fn void main(String[] args) {
     nc.retention = set_retention();
     nc.process_map = process_map;
 
-    HashMap{char[4], String} sni_cache;
-    sni_cache.init(&libc, 1024);
-    defer sni_cache.free();
-    nc.sni_cache = sni_cache;
-
-    BufferedChannel{HostnameEvent}* hostname_channel = channel::create_buffered(&libc, 1024)!!;
-    defer hostname_channel.destroy();
-    nc.hostname_channel = hostname_channel;
-
-    LibcAllocator hostname_alloc;
-    HostnameArgs hostname_args;
-    hostname_args.libc = hostname_alloc;
-    hostname_args.pcap = pcap;
-    hostname_args.hostname_channel = hostname_channel;
-    hostname_args.quit = &nc.quit;
-
-    t_4.create((ThreadFn)&fetch::fetch_hostname, &hostname_args)!!;
     t_3.create((ThreadFn)&init_ui, &nc)!!;
     t_1.create((ThreadFn)&fetch::fetch_data_from_ebpf, &nc)!!;
     t_2.create((ThreadFn)&fetch::snapshot_loop, &nc)!!;
 
-    t_4.join()!!;
     t_3.join()!!;
     t_1.join()!!;
     t_2.join()!!;

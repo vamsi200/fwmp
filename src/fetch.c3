@@ -6,9 +6,7 @@ import std::collections::list;
 import std::collections::map;
 import std::thread::channel;
 import std::time;
-import std::net::os;
 import libc;
-import libpcap;
 
 const ushort AF_INET  = 2;
 const ushort AF_INET6 = 10;
@@ -167,6 +165,7 @@ struct RingBufContext {
 
 fn int ringbuf_callback(void* ctx, void* data, usz size) {
     RingBufContext* context = ctx;
+    if (stopping()) return -1;
     if (size != Event::size) return 0;
 
     Event event;
@@ -176,16 +175,26 @@ fn int ringbuf_callback(void* ctx, void* data, usz size) {
     return 0;
 }
 
-struct HostnameEvent {
-    char[4] ip;
-    String hostname;
+struct Metadata {
+    char[256] hostname;
+    char[256] canonical;
+    char[48] resolver;
+    char[128] subject;
+    char[128] issuer;
+    char[32] service;
 }
+
+extern fn void request_stop() @cname("fw_stop");
+extern fn bool stopping() @cname("fw_stopping");
+extern fn void capture_start() @cname("fw_start");
+extern fn void capture_end() @cname("fw_end");
+extern fn void capture_poll() @cname("fw_poll");
+extern fn void describe(Metadata* meta, int family, char* ip, ushort remote, ushort local) @cname("fw_describe");
 
 struct NetworkChannel {
     LibcAllocator libc;
     BufferedChannel{Event}* channel;
     BufferedChannel{NetworkSnapshot}* snapshot_channel;
-    BufferedChannel{HostnameEvent}* hostname_channel;
     int map_fd;
     RingBufContext* ring_buf_ctx;
     RingBuffer* rb;
@@ -194,10 +203,8 @@ struct NetworkChannel {
     HashMap{Application, ulong} app_map;
     HashMap{ulong, Socket} sock_map;
     HashMap{uint, ProcessInfo} process_map;
-    HashMap{char[4], String} sni_cache;
     ulong next_app_id;
     NanoDuration retention;
-    bool quit;
 }
 
 fn ulong lookup_bytes(BpfMap* map, ulong cookie) {
@@ -213,40 +220,17 @@ fn void fetch_data_from_ebpf(NetworkChannel* nc) {
     LibcAllocator libc;
 
     @pool_init(&libc, 8192) {
-        List{ulong} live_cookies;
-        live_cookies.init(tmem);
+        while (!stopping()) {
+            int ret = libbpf::ring_buffer__poll(nc.rb, 25);
 
-        while (true && !nc.quit) {
-            int ret = libbpf::ring_buffer__poll(nc.rb, 100);
-
+            if (stopping()) break;
             if (ret < 0) {
                 io::printfn("poll error: %d", ret);
                 break;
             }
 
             foreach (event : nc.ring_buf_ctx.events) {
-                if (event.event_type == EventType.CLOSE) {
-                    foreach (i, cookie : live_cookies) {
-                        if (cookie == event.sock_cookie) {
-                            live_cookies.remove_at(i);
-                            break;
-                        }
-                    }
-                } else {
-                    bool tracked = false;
-
-                    foreach (cookie : live_cookies) {
-                        if (cookie == event.sock_cookie) {
-                            tracked = true;
-                            break;
-                        }
-                    }
-
-                    if (!tracked) {
-                        live_cookies.push(event.sock_cookie);
-                    }
-                }
-
+                if (stopping()) break;
                 if (!@ok(nc.channel.try_push(event))) {
                     io::printn("Failed to send event");
                 }
@@ -386,66 +370,6 @@ fn NetworkInfo? get_process_info(NetworkChannel* recv) {
     };
 }
 
-typedef SockAddrPtr = void*;
-const NI_MAXHOST = 1000;
-
-extern fn CInt getnameinfo(
-    SockAddrPtr sa,
-    Socklen_t salen,
-    ZString host,
-    Socklen_t hostlen,
-    ZString serv,
-    Socklen_t servlen,
-    CInt flags
-) @cname("getnameinfo");
-
-fn SockAddrPtr build_sockaddr(char[] addr_bytes, ushort family) @if(os::SUPPORTS_INET) => @pool() {
-    if (family == AF_INET) {
-        SockAddrIn* sa = mem::tnew(SockAddrIn);
-        *sa = { .sin_family = AF_INET, .sin_port = 0, .sin_addr = 0, .sin_zero = { } };
-
-        mem::copy(&sa.sin_addr, addr_bytes.ptr, 4);
-        return (SockAddrPtr)sa;
-    }
-
-    SockAddrIn6* sa6 = mem::tnew(SockAddrIn6);
-    *sa6 = {
-        .sin6_family = AF_INET6,
-        .sin6_port = 0,
-        .sin6_flowinfo = 0,
-        .sin6_addr = { },
-        .sin6_scope_id = 0
-    };
-
-    mem::copy(&sa6.sin6_addr, addr_bytes.ptr, 16);
-    return (SockAddrPtr)sa6;
-}
-
-fn Socklen_t sockaddr_len(ushort family) {
-    return family == AF_INET ? SockAddrIn::size : SockAddrIn6::size;
-}
-
-const NI_NAMEREQD = 0x0008;
-
-fn String? nameinfo(char[] addr_bytes, ushort family, LibcAllocator alloc) @if(os::SUPPORTS_INET) {
-    @pool_init(&alloc, 256) {
-        char[NI_MAXHOST] host_buf;
-        SockAddrPtr sa = build_sockaddr(addr_bytes, family);
-        if (getnameinfo(
-            sa,
-            sockaddr_len(family),
-            (ZString)&host_buf,
-            NI_MAXHOST,
-            null,
-            0,
-            NI_NAMEREQD
-        )) {
-            return NAMEINFO_FAILED~;
-        }
-        return ((ZString)&host_buf).copy(&alloc);
-    };
-}
-
 fn void? collect_network_snapshot(NetworkChannel* network_channel, List{ulong}* to_remove) {
     Clock start = clock::now();
 
@@ -460,24 +384,21 @@ fn void? collect_network_snapshot(NetworkChannel* network_channel, List{ulong}* 
 
     to_remove.clear();
 
-    for (;;) {
-        HostnameEvent? he = network_channel.hostname_channel.try_pop();
-        if (catch he) break;
-        network_channel.sni_cache.set(he.ip, he.hostname);
-    }
-
-    for (;;) {
+    capture_poll();
+    while (!stopping()) {
         if (clock::now() - start >= network_channel.fetch_interval) {
             break;
         }
 
         NetworkInfo? info = get_process_info(network_channel);
         if (catch info) {
+            capture_poll();
             continue;
         }
     }
 
     foreach (sock : network_channel.sock_map.value_iter()) {
+        if (stopping()) break;
         ulong sent = lookup_bytes(network_channel.network_stats.sent, sock.sock_cookie);
 
         ulong recv = lookup_bytes(network_channel.network_stats.recv, sock.sock_cookie);
@@ -493,8 +414,9 @@ fn void? collect_network_snapshot(NetworkChannel* network_channel, List{ulong}* 
             continue;
         }
 
-        String? host_lookup = network_channel.sni_cache.get(sock.identity.remote.addr[..3]);
-        String hostname     = host_lookup ?? "";
+        Metadata meta;
+        describe(&meta, sock.identity.family, &sock.identity.remote.addr[0],
+            sock.identity.remote.port, sock.identity.local.port);
 
         InspectInformation inspect_info = {
             .remote_addr = sock.identity.remote.addr,
@@ -506,7 +428,7 @@ fn void? collect_network_snapshot(NetworkChannel* network_channel, List{ulong}* 
             .traffic_stats = traffic_stats,
             .ppid = process_info.process.ppid,
             .process_name = process_info.process.name,
-            .hostname = hostname,
+            .meta = meta,
             .state = process_info.process.state,
             .exe_path = process_info.exe_path,
             .cmdline = process_info.cmdline,
@@ -534,15 +456,23 @@ fn void? collect_network_snapshot(NetworkChannel* network_channel, List{ulong}* 
         network_channel.sock_map.remove(cookie);
     }
 
+    List{AppRow} apps;
+    apps.init(&network_channel.libc);
+    network_channel.app_map.@each(; Application app, ulong id) {
+        apps.push({ .app = app, .id = id });
+    };
     NetworkSnapshot ns = {
-        .app = network_channel.app_map,
+        .apps = apps,
         .sock = sockets_list,
         .traffic_stats = traffic_stats_list,
         .information = inspect_info_list,
     };
 
     if (!@ok(network_channel.snapshot_channel.try_push(ns))) {
-        io::printn("failed to send snapshot");
+        apps.free();
+        sockets_list.free();
+        traffic_stats_list.free();
+        inspect_info_list.free();
     }
 
     return;
@@ -565,150 +495,32 @@ struct InspectInformation {
     ushort remote_port;
     char family;
     Protocol protocol;
-    String hostname;
-    // String cname;
-    // String Cert;
-    // String resolver;
+    Metadata meta;
     SocketState sock_state;
     TrafficStats traffic_stats;
     ulong sock_cookie;
 }
 
+struct AppRow {
+    Application app;
+    ulong id;
+}
+
 struct NetworkSnapshot {
-    HashMap{Application, ulong} app;
+    List{AppRow} apps;
     List{Socket} sock;
     List{TrafficStats} traffic_stats;
     List{InspectInformation} information;
 }
 
 fn void? snapshot_loop(NetworkChannel* network_channel) {
+    capture_start();
+    defer capture_end();
     List{ulong} to_remove;
     to_remove.init(&network_channel.libc);
     defer to_remove.free();
 
-    while (true && !network_channel.quit) {
+    while (!stopping()) {
         if (catch collect_network_snapshot(network_channel, &to_remove)) return;
-    }
-}
-
-fn ushort bswap16(ushort v) {
-    return (ushort)(((v & 0xFF) << 8) | ((v >> 8) & 0xFF));
-}
-
-// TLS record header (5 bytes)
-//   content_type   = 0x16 (handshake)
-//   version        (2 bytes, ignore)
-//   length         (2 bytes)
-// Handshake header (4 bytes)
-//   msg_type       = 0x01 (ClientHello)
-//   length         (3 bytes)
-// ClientHello body
-//   version (2) + random (32) + session_id_len (1) + session_id (var)
-//   + cipher_suites_len (2) + cipher_suites (var)
-//   + compression_methods_len (1) + compression_methods (var)
-//   + extensions_len (2)
-//   extensions[]:
-//     ext_type (2) + ext_len (2) + ext_data (var)
-//     if ext_type == 0x0000 (server_name)
-//       inside: server_name_list_len (2) + entry_type (1, 0x00=hostname)
-//               + hostname_len (2) + hostname bytes
-
-fn String? extract_sni(Allocator alloc, char[] tcp_payload) {
-    if (tcp_payload.len < 9) return NOT_TLS_ERROR~;
-    if (tcp_payload[0] != 0x16) return NOT_TLS_ERROR~; // not a handshake record
-    if (tcp_payload[5] != 0x01) return NOT_CLIENT_HELLO_ERROR~; // not ClientHello
-
-    uint pos = 5 + 4; // skip record header (5) + handshake header (4)
-    if ((long)pos + 34 > tcp_payload.len) return MALFORMED_ERROR~;
-    pos += 2 + 32; // client_version(2) + random(32)
-
-    char session_id_len = tcp_payload[pos];
-    pos += 1 + (uint)session_id_len;
-    if ((long)pos + 2 > tcp_payload.len) return MALFORMED_ERROR~;
-
-    ushort cipher_suites_len = bswap16(*(ushort*)&tcp_payload[pos]);
-    pos += 2 + (uint)cipher_suites_len;
-    if ((long)pos + 1 > tcp_payload.len) return MALFORMED_ERROR~;
-
-    char compression_len = tcp_payload[pos];
-    pos += 1 + (uint)compression_len;
-    if ((long)pos + 2 > tcp_payload.len) return MALFORMED_ERROR~;
-
-    ushort ext_total_len = bswap16(*(ushort*)&tcp_payload[pos]);
-    pos += 2;
-    uint ext_end = pos + (uint)ext_total_len;
-    if (ext_end > tcp_payload.len) return MALFORMED_ERROR~;
-
-    while (pos + 4 <= ext_end) {
-        ushort ext_type = bswap16(*(ushort*)&tcp_payload[pos]);
-        ushort ext_len  = bswap16(*(ushort*)&tcp_payload[pos + 2]);
-        pos += 4;
-        if (pos + ext_len > ext_end) return MALFORMED_ERROR~;
-
-        if (ext_type == 0x0000) {
-            uint sni_pos = pos + 2 + 1; // skip list_len(2) + entry_type(1)
-            if (sni_pos + 2 > pos + ext_len) return MALFORMED_ERROR~;
-            ushort host_len = ((ushort)tcp_payload[sni_pos] << 8)
-                | (ushort)tcp_payload[sni_pos + 1];
-            sni_pos += 2;
-            if (sni_pos + host_len > pos + ext_len) return MALFORMED_ERROR~;
-
-            String sni_view = (String)tcp_payload[sni_pos..sni_pos + host_len - 1];
-            return sni_view;
-        }
-        pos += ext_len;
-    }
-
-    return NO_SNI_FOUND_ERROR~;
-}
-
-struct HostnameArgs {
-    Pcap_t* pcap;
-    LibcAllocator libc;
-    BufferedChannel{HostnameEvent}* hostname_channel;
-    bool* quit;
-}
-
-fn void fetch_hostname(HostnameArgs* hostname_args) {
-    Pcap_t* pcap = hostname_args.pcap;
-    while (!*hostname_args.quit) {
-        char* data;
-        Pcap_pkthdr* header;
-        CInt out = pcap::pcap_next_ex(pcap, &header, &data);
-        if (out == 0) continue;
-        if (out == -1) {
-            io::printfn("capture error: %s", pcap::pcap_geterr(pcap));
-            continue;
-        }
-
-        char[] frame = data[:(usz)header.caplen];
-        if (frame.len < 14) continue;
-        char[] ip_pkt = frame[14..];
-        if (ip_pkt.len < 20) continue;
-
-        // high nibble is ip version and lower is internet header length
-        char ihl        = ip_pkt[0] & 0x0F;
-        uint ip_hdr_len = (uint)ihl * 4;
-        if (ip_pkt.len < ip_hdr_len) continue;
-        char protocol = ip_pkt[9];
-
-        char[] l4_payload = ip_pkt[ip_hdr_len..];
-
-        if (protocol == 6) {
-            char data_offset = (l4_payload[12] >> 4) & 0x0F;
-            uint tcp_hdr_len = (uint)data_offset * 4;
-            if (l4_payload.len < tcp_hdr_len) continue;
-            char[] tcp_payload = l4_payload[tcp_hdr_len..];
-
-            String? sni = extract_sni(tmem, tcp_payload);
-            if (catch sni) continue;
-
-            char[4] dst_ip;
-            mem::copy(&dst_ip, &ip_pkt[16], 4);
-            HostnameEvent he = { .ip = dst_ip, .hostname = sni.copy(&hostname_args.libc) };
-            if (!@ok(hostname_args.hostname_channel.try_push(he))) {
-                io::printn("failed to send hostname event");
-            }
-        }
     }
 }
