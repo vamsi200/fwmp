@@ -153,8 +153,8 @@ Navigation can be performed using the arrow keys or Vim-style keys:
 
 Future versions will add higher-level information about individual connections, including:
 
-- Hostname
-- CNAME
-- DNS resolver
-- Protocol details
-- TLS certificate information
+- Hostname - Added
+- CNAME - Added
+- DNS resolver - Added
+- Protocol details - Added
+- TLS certificate information - Added
